@@ -7,6 +7,7 @@ from typing import Optional
 from contextlib import AsyncExitStack
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from logger import logger
 
 
 class MCPClient:
@@ -21,22 +22,48 @@ class MCPClient:
         self.tools = []
         self.stdio = None
         self.write = None
+        self._initialized = False
     
     async def init(self):
         """初始化客户端，连接服务器并获取工具列表"""
+        if self._initialized:
+            return
         await self.connect_to_server()
+        self._initialized = True
     
     async def close(self):
         """关闭客户端，释放资源"""
+        if not self._initialized:
+            return
+        
         try:
-            self.session = None
+            # 先清理 session
+            if self.session:
+                try:
+                    # 尝试正常关闭 session
+                    await asyncio.wait_for(self.session.__aexit__(None, None, None), timeout=1.0)
+                except asyncio.TimeoutError:
+                    logger.warning(f"Timeout closing session for {self.name}")
+                except Exception as e:
+                    logger.warning(f"Error closing session for {self.name}: {e}")
+                finally:
+                    self.session = None
+            
+            # 清理 exit_stack
             if hasattr(self, 'exit_stack'):
                 try:
-                    await self.exit_stack.aclose()
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                    # 使用 asyncio.shield 保护关闭操作，避免被取消
+                    await asyncio.shield(self.exit_stack.aclose())
+                except asyncio.CancelledError:
+                    # 如果被取消，记录并继续
+                    logger.debug(f"Close cancelled for {self.name}")
+                except Exception as e:
+                    logger.warning(f"Error closing exit stack for {self.name}: {e}")
+        except Exception as e:
+            logger.warning(f"Error closing MCP client {self.name}: {e}")
+        finally:
+            self._initialized = False
+            logger.debug(f"MCP client {self.name} closed")
     
     def get_tools(self):
         """获取工具列表"""
@@ -44,6 +71,8 @@ class MCPClient:
     
     async def call_tool(self, name: str, params: dict):
         """调用远程工具"""
+        if not self.session:
+            raise Exception(f"MCP client {self.name} not initialized")
         return await self.session.call_tool(name=name, arguments=params)
     
     async def connect_to_server(self):

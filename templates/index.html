@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RAG 智能助手</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        .cursor {
+            display: inline-block;
+            width: 2px;
+            height: 1em;
+            background-color: #333;
+            animation: blink 1s step-end infinite;
+            vertical-align: middle;
+        }
+        @keyframes blink { 50% { opacity: 0; } }
+        
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+        
+        .status-connected {
+            background-color: #10b981;
+            box-shadow: 0 0 4px #10b981;
+        }
+        .status-disconnected {
+            background-color: #ef4444;
+            box-shadow: 0 0 4px #ef4444;
+        }
+        .status-checking {
+            background-color: #f59e0b;
+            animation: pulse 1s infinite;
+        }
+        
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+    </style>
+</head>
+<body class="bg-gray-50 h-screen flex flex-col">
+    <header class="bg-white border-b border-gray-200 px-6 py-4 flex items-center justify-between shadow-sm">
+        <div class="flex items-center gap-2">
+            <div class="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center text-white font-bold">AI</div>
+            <h1 class="text-lg font-semibold text-gray-800">RAG 知识库助手</h1>
+        </div>
+        <div class="flex items-center gap-3">
+            <div class="flex items-center gap-2">
+                <div id="status-dot" class="w-2 h-2 rounded-full status-checking"></div>
+                <span id="status-text" class="text-xs text-gray-500">检测中...</span>
+            </div>
+        </div>
+    </header>
+
+    <main class="flex-1 overflow-y-auto p-4 md:p-6 space-y-6" id="chat-container">
+        <div class="flex gap-4">
+            <div class="w-8 h-8 bg-blue-600 rounded-full flex-shrink-0 flex items-center justify-center text-white text-xs">AI</div>
+            <div class="bg-gray-100 rounded-2xl px-4 py-3 text-gray-800 max-w-[85%]">
+                你好！我是你的本地知识库助手。请问有什么可以帮你的吗？
+            </div>
+        </div>
+    </main>
+
+    <div class="bg-white border-t border-gray-200 p-4">
+        <div class="max-w-4xl mx-auto relative">
+            <form id="chat-form" class="relative">
+                <input type="text" id="user-input"
+                    class="w-full border border-gray-300 rounded-xl py-3 pl-4 pr-12 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent shadow-sm"
+                    placeholder="输入你的问题... (按 Enter 发送)"
+                    autocomplete="off">
+                <button type="submit" id="send-button"
+                    class="absolute right-2 top-2 bg-blue-600 hover:bg-blue-700 text-white p-1.5 rounded-lg transition-colors disabled:opacity-50">
+                    <svg class="h-5 w-5" fill="currentColor" viewBox="0 0 20 20">
+                        <path d="M10.894 2.553a1 1 0 00-1.788 0l-7 14a1 1 0 001.169 1.409l5-1.429A1 1 0 009 15.571V11a1 1 0 112 0v4.571a1 1 0 00.725.962l5 1.428a1 1 0 001.17-1.408l-7-14z"/>
+                    </svg>
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <script>
+        const chatContainer = document.getElementById('chat-container');
+        const chatForm = document.getElementById('chat-form');
+        const userInput = document.getElementById('user-input');
+        const sendButton = document.getElementById('send-button');
+        const statusDot = document.getElementById('status-dot');
+        const statusText = document.getElementById('status-text');
+        
+        let isProcessing = false;
+        
+        // 更新连接状态
+        function updateStatus(connected) {
+            if (connected) {
+                statusDot.className = 'w-2 h-2 rounded-full status-connected';
+                statusText.textContent = '已连接';
+                statusText.className = 'text-xs text-green-600';
+            } else {
+                statusDot.className = 'w-2 h-2 rounded-full status-disconnected';
+                statusText.textContent = '未连接';
+                statusText.className = 'text-xs text-red-600';
+            }
+        }
+        
+        // 测试连接
+        async function testConnection() {
+            try {
+                const response = await fetch('/test');
+                if (response.ok) {
+                    updateStatus(true);
+                    console.log('✅ 服务器连接正常');
+                    return true;
+                } else {
+                    updateStatus(false);
+                    console.log('❌ 服务器响应异常');
+                    return false;
+                }
+            } catch (error) {
+                updateStatus(false);
+                console.error('❌ 连接失败:', error);
+                return false;
+            }
+        }
+        
+        // 滚动到底部
+        function scrollToBottom() {
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+        }
+        
+        // 添加消息
+        function appendMessage(role, text, isStreaming = false) {
+            const div = document.createElement('div');
+            div.className = `flex gap-4 ${role === 'user' ? 'flex-row-reverse' : ''}`;
+            
+            const avatar = role === 'user'
+                ? `<div class="w-8 h-8 bg-gray-300 rounded-full flex-shrink-0 flex items-center justify-center text-gray-600 text-xs font-bold">我</div>`
+                : `<div class="w-8 h-8 bg-blue-600 rounded-full flex-shrink-0 flex items-center justify-center text-white text-xs font-bold">AI</div>`;
+            
+            const contentClass = role === 'user'
+                ? 'bg-blue-600 text-white'
+                : 'bg-gray-100 text-gray-800';
+            
+            const cursorHtml = isStreaming ? '<span class="cursor"></span>' : '';
+            
+            div.innerHTML = `
+                ${avatar}
+                <div class="max-w-[85%] rounded-2xl px-4 py-3 ${contentClass} leading-relaxed text-sm md:text-base shadow-sm">
+                    <div class="whitespace-pre-wrap">${escapeHtml(text)}${cursorHtml}</div>
+                </div>
+            `;
+            chatContainer.appendChild(div);
+            scrollToBottom();
+            return div;
+        }
+        
+        // 更新消息内容
+        function updateMessage(messageDiv, text, isStreaming = false) {
+            const contentDiv = messageDiv.querySelector('.whitespace-pre-wrap');
+            if (contentDiv) {
+                const cursorHtml = isStreaming ? '<span class="cursor"></span>' : '';
+                contentDiv.innerHTML = escapeHtml(text) + cursorHtml;
+                scrollToBottom();
+            }
+        }
+        
+        // HTML 转义
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+        
+        // 发送消息
+        async function sendMessage(message) {
+            if (isProcessing) return;
+            
+            // 显示用户消息
+            appendMessage('user', message);
+            userInput.value = '';
+            
+            isProcessing = true;
+            sendButton.disabled = true;
+            
+            let aiMessageDiv = null;
+            let fullText = '';
+            let hasReceivedData = false;
+            
+            try {
+                console.log('发送消息:', message);
+                
+                const response = await fetch('/chat/stream', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message: message })
+                });
+                
+                console.log('响应状态:', response.status);
+                
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
+                }
+                
+                // 创建 AI 消息框
+                aiMessageDiv = appendMessage('assistant', '', true);
+                
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                
+                while (true) {
+                    const { done, value } = await reader.read();
+                    
+                    if (done) {
+                        console.log('流式读取完成');
+                        break;
+                    }
+                    
+                    // 解码数据
+                    const chunk = decoder.decode(value, { stream: true });
+                    console.log('收到数据块:', chunk);
+                    
+                    if (chunk) {
+                        hasReceivedData = true;
+                        fullText += chunk;
+                        updateMessage(aiMessageDiv, fullText, true);
+                    }
+                }
+                
+                // 最终更新，移除光标
+                if (fullText) {
+                    updateMessage(aiMessageDiv, fullText, false);
+                    console.log('完整响应:', fullText);
+                } else if (!hasReceivedData) {
+                    updateMessage(aiMessageDiv, '抱歉，没有收到响应数据。', false);
+                }
+                
+            } catch (error) {
+                console.error('错误:', error);
+                if (aiMessageDiv) {
+                    updateMessage(aiMessageDiv, `错误: ${error.message}`, false);
+                } else {
+                    appendMessage('assistant', `错误: ${error.message}`, false);
+                }
+            } finally {
+                isProcessing = false;
+                sendButton.disabled = false;
+                userInput.focus();
+            }
+        }
+        
+        // 事件监听
+        chatForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const message = userInput.value.trim();
+            if (message && !isProcessing) {
+                sendMessage(message);
+            }
+        });
+        
+        userInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const message = userInput.value.trim();
+                if (message && !isProcessing) {
+                    sendMessage(message);
+                }
+            }
+        });
+        
+        // 页面加载
+        window.addEventListener('DOMContentLoaded', async () => {
+            console.log('页面加载完成');
+            await testConnection();
+            userInput.focus();
+            
+            // 每30秒测试一次连接
+            setInterval(testConnection, 30000);
+        });
+    </script>
+</body>
+</html>

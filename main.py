@@ -17,9 +17,11 @@ from pathlib import Path
 from config import Config
 from logger import logger
 from MCPClient import MCPClient
+from mcp_servers import MCP_SERVERS
 from Agent import Agent
 from EmbeddingRetriver import EmbeddingRetriever
 from logTitle import logTitle
+from text_splitter import split_daodejing, split_general
 
 # 忽略资源警告
 warnings.filterwarnings("ignore", category=ResourceWarning)
@@ -42,11 +44,11 @@ class RAGAgent:
         """创建 MCP 客户端（只创建一次）"""
         if self._mcp_clients is None:
             self._mcp_clients = []
-            for server_config in Config.MCP_SERVERS:
+            for server in MCP_SERVERS:
                 client = MCPClient(
-                    name=server_config["name"],
-                    command=server_config["command"],
-                    args=server_config["args"]
+                    name=server["name"],
+                    command=server["command"],
+                    args=server["args"]
                 )
                 self._mcp_clients.append(client)
         return self._mcp_clients
@@ -56,40 +58,24 @@ class RAGAgent:
         if self._retriever is not None:
             logger.info("Using cached retriever")
             return self._retriever
-        
+
         logger.info("Creating new retriever...")
         retriever = EmbeddingRetriever()
-        
+
         # 检查是否已有数据（ChromaDB 自动持久化）
         if retriever.vectorStore.get_size() > 0:
             logger.info(f"Loaded existing ChromaDB data with {retriever.vectorStore.get_size()} documents")
             self._retriever = retriever
             return self._retriever
-        
+
         # 首次运行，索引文档
         if not os.path.exists(Config.KNOWLEDGE_DIR):
             logger.warning(f"Knowledge directory not found: {Config.KNOWLEDGE_DIR}")
             self._retriever = retriever
             return self._retriever
-        
-        # 索引文档
-        logger.info(f"Indexing documents from {Config.KNOWLEDGE_DIR}...")
-        file_count = 0
-        
-        for file in os.listdir(Config.KNOWLEDGE_DIR):
-            if file.endswith(('.txt', '.md', '.rst', '.json')):
-                file_path = os.path.join(Config.KNOWLEDGE_DIR, file)
-                try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        text = f.read()
-                    if text.strip():
-                        await retriever.embedDocument(text)
-                        file_count += 1
-                        logger.debug(f"Indexed: {file}")
-                except Exception as e:
-                    logger.error(f"Error reading {file}: {e}")
-        
-        logger.info(f"Indexed {file_count} documents")
+
+        await self._index_knowledge(retriever)
+
         self._retriever = retriever
         return self._retriever
     
@@ -110,17 +96,51 @@ class RAGAgent:
         return self._agent
     
     async def retrieve_context(self, query: str):
-        """检索相关上下文"""
+        """检索相关上下文，并控制长度（增加相似度过滤）"""
         retriever = await self.get_retriever()
-        
         if retriever.vectorStore.get_size() == 0:
             return ""
-        
+
         logger.info(f"Retrieving context for: {query[:50]}...")
-        context_list = await retriever.retrive(query, Config.TOP_K)
-        context = "\n\n---\n\n".join(context_list)
-        logger.info(f"Retrieved {len(context_list)} documents")
-        
+
+        # 获取带分数的检索结果（候选数量 = TOP_K * 倍数）
+        candidate_k = Config.TOP_K * Config.CANDIDATE_MULTIPLIER
+        results_with_scores = retriever.vectorStore.search_with_scores(query, candidate_k)
+        if not results_with_scores:
+            return ""
+
+        # 相似度阈值（可根据需要调整，0.5 表示中等相关）
+        SIM_THRESHOLD = 0.5
+        filtered = [(doc, score, meta) for doc, score, meta in results_with_scores if score >= SIM_THRESHOLD]
+        if not filtered:
+            logger.info(f"No relevant documents above threshold {SIM_THRESHOLD}")
+            return ""
+
+        # 按分数降序排序，取前 TOP_K 个
+        filtered.sort(key=lambda x: x[1], reverse=True)
+        context_list = [doc for doc, _, _ in filtered[:Config.TOP_K]]
+
+        # 以下 token 截断逻辑保持不变
+        import tiktoken
+        enc = tiktoken.get_encoding("cl100k_base")
+        MAX_DOC_TOKENS = 2000
+        MAX_TOTAL_TOKENS = 28000
+
+        truncated_list = []
+        total_tokens = 0
+        for doc in context_list:
+            tokens = enc.encode(doc)
+            if len(tokens) > MAX_DOC_TOKENS:
+                doc = enc.decode(tokens[:MAX_DOC_TOKENS]) + "\n...(内容过长已截断)"
+                tokens = tokens[:MAX_DOC_TOKENS]
+            if total_tokens + len(tokens) + 100 > MAX_TOTAL_TOKENS:
+                logger.warning("上下文总 token 接近上限，停止添加更多文档")
+                break
+            truncated_list.append(doc)
+            total_tokens += len(tokens)
+
+        context = "\n\n---\n\n".join(truncated_list)
+        logger.info(f"Retrieved {len(truncated_list)} documents, total tokens approx {total_tokens}")
         return context
     
     async def close(self):
@@ -129,6 +149,42 @@ class RAGAgent:
             await self._agent.close()
         if self._retriever:
             await self._retriever.close()
+    async def _index_knowledge(self, retriever):
+        """索引知识库（自动识别文件类型并切分）"""
+        texts = []
+        metadatas = []
+
+        for file in os.listdir(Config.KNOWLEDGE_DIR):
+            if not file.endswith(('.txt', '.md', '.rst', '.json')):
+                continue
+            file_path = os.path.join(Config.KNOWLEDGE_DIR, file)
+            try:
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                if not content.strip():
+                    continue
+
+                # 根据文件名选择切分方式
+                if "道德经" in file:
+                    chunks_with_meta = split_daodejing(content, file)
+                else:
+                    chunks_with_meta = [(chunk, {"source": file}) for chunk, _ in split_general(content)]
+
+                for chunk_text, extra_meta in chunks_with_meta:
+                    texts.append(chunk_text)
+                    meta = {"source": file}
+                    meta.update(extra_meta)
+                    metadatas.append(meta)
+
+                logger.info(f"Split {file} into {len(chunks_with_meta)} chunks")
+            except Exception as e:
+                logger.error(f"Error processing {file}: {e}")
+
+        if texts:
+            logger.info(f"Adding {len(texts)} chunks to vector store...")
+            await retriever.embed_documents_batch(texts, metadatas)
+        else:
+            logger.warning("No valid documents found")
 
 
 async def interactive_mode():
@@ -181,23 +237,11 @@ async def interactive_mode():
                 continue
             
             if user_input.lower() == '/reload':
-                # 清空 ChromaDB 数据
+                retriever = await manager.get_retriever()
                 retriever.vectorStore.clear()
-                # 重新索引
                 print("🔄 重新加载文档...")
-                knowledgeDir = Config.KNOWLEDGE_DIR
-                if os.path.exists(knowledgeDir):
-                    for file in os.listdir(knowledgeDir):
-                        if file.endswith(('.txt', '.md', '.rst', '.json')):
-                            file_path = os.path.join(knowledgeDir, file)
-                            try:
-                                with open(file_path, 'r', encoding='utf-8') as f:
-                                    text = f.read()
-                                if text.strip():
-                                    await retriever.embedDocument(text)
-                            except Exception as e:
-                                print(f"Error reading {file}: {e}")
-                print("✅ 文档已重新加载")
+                await manager._index_knowledge(retriever)
+                print(f"✅ 重新索引完成")
                 continue
             
             if user_input.lower() == '/save':
@@ -237,19 +281,27 @@ async def interactive_mode():
             # 构建增强提示
             enhanced_input = user_input
             if context:
-                enhanced_input = f"【参考信息】\n{context}\n\n【用户问题】\n{user_input}"
-            
+                enhanced_input = f"""【参考信息】
+{context}
+
+【用户问题】
+{user_input}
+
+【指令】
+请优先使用【参考信息】中的内容回答问题。如果【参考信息】与问题无关或不足以给出准确答案，请根据你自己的知识回答。"""
+            else:
+                enhanced_input = user_input
             # 执行任务（带流式输出）
             print(f"\n💭 思考中... (第 {conversation_count} 轮)\n")
             
             response = await current_agent.invoke(
                 enhanced_input,
-                stream_callback=None  # 流式输出已在 ChatOpenAI 中处理
+                stream_callback=None  # 流式输出已在 ChatO penAI 中处理
             )
             
             print()  # 额外换行
             
-    finally:
+    finally:     
         await manager.close()
 
 
@@ -263,8 +315,7 @@ async def single_mode():
     try:
         # 预设任务
         TASK = f"""
-        告诉我 Chelsey Dietrich 的信息，从 knowledge 目录中查找，
-        总结后创作一个关于她的故事，保存到{Config.CURRENT_DIR}/antonette.md
+        解决用户的问题。
         """
         
         print(f"📋 任务: {TASK[:100]}...\n")
