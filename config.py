@@ -62,3 +62,4 @@ class Config:
 
 # 初始化目录
 Config.ensure_directories()
+
