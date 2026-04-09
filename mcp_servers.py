@@ -15,3 +15,4 @@ MCP_SERVERS = [
         "args": ['-y', '@modelcontextprotocol/server-filesystem', CURRENT_DIR]
     }
 ]
+

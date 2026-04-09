@@ -179,3 +179,4 @@ class ChatOpenAI:
         except Exception as e:
             logger.warning(f"Failed to load history: {e}")
             return False
+

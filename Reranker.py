@@ -70,3 +70,5 @@ class Reranker:
         except Exception as e:
             logger.error(f"Rerank API 异常: {e}")
             return documents[:top_n]
+
+

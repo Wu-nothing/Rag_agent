@@ -107,3 +107,5 @@ class VectorStore:
         """获取所有文档"""
         results = self.collection.get()
         return results['documents'] if results['documents'] else []
+
+

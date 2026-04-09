@@ -40,3 +40,4 @@ def setup_logger(name: str = "RAGAgent", level: int = logging.INFO):
 
 # 全局 logger
 logger = setup_logger()
+

@@ -81,3 +81,5 @@ class EmbeddingRetriever:
         """关闭连接（ChromaDB 无需关闭）"""
         pass
 
+
+
