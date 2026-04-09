@@ -282,3 +282,5 @@ class ChatOpenAI:
         
         # 在后台线程中运行同步调用
         return await asyncio.to_thread(sync_summary)
+
+        
