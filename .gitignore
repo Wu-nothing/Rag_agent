@@ -34,3 +34,5 @@ Thumbs.db
 knowledge/*.md
 *.pid
 .DS_Store
+.DS_Store
+.cache/
