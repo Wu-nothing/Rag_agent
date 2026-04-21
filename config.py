@@ -13,7 +13,7 @@ class Config:
     
     # 模型配置
     EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")  #也可以用 “BAAI/bge-large-zh-v1.5”这个embedding模型
-    LLM_MODEL = os.getenv("LLM_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+    LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-ai/DeepSeek-V3")
     
     # API 配置
     API_KEY = os.getenv("API_KEY", "")
@@ -32,6 +32,7 @@ class Config:
     CANDIDATE_MULTIPLIER = 2     # 向量检索候选倍数（例如 TOP_K * 2 = 6 个候选）
     CHUNK_SIZE = 500
     CHUNK_OVERLAP = 50
+
 
     # 重排序配置
     RERANK_ENABLED = True        # 是否启用重排序

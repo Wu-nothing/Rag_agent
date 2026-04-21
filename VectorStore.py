@@ -47,16 +47,29 @@ class VectorStore:
         return doc_id
     
     def add_embeddings(self, texts: list, metadatas: list = None, ids: list = None):
-        """批量添加文档"""
+        """批量添加文档（自动分批，每批最多 64 个）"""
+        if not texts:
+            return []
+
+        batch_size = 64  # 嵌入 API 限制
+        total = len(texts)
+
         if ids is None:
             import uuid
             ids = [str(uuid.uuid4()) for _ in texts]
-        
-        self.collection.add(
-            documents=texts,
-            metadatas=metadatas,
-            ids=ids
-        )
+
+        # 分批处理
+        for i in range(0, total, batch_size):
+            batch_texts = texts[i:i+batch_size]
+            batch_ids = ids[i:i+batch_size]
+            batch_metadatas = metadatas[i:i+batch_size] if metadatas else None
+
+            self.collection.add(
+                documents=batch_texts,
+                metadatas=batch_metadatas,
+                ids=batch_ids
+            )
+
         return ids
     
     def search(self, query: str, topk: int = 3):

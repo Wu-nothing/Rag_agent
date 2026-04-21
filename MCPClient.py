@@ -40,7 +40,6 @@ class MCPClient:
             # 先清理 session
             if self.session:
                 try:
-                    # 尝试正常关闭 session
                     await asyncio.wait_for(self.session.__aexit__(None, None, None), timeout=1.0)
                 except asyncio.TimeoutError:
                     logger.warning(f"Timeout closing session for {self.name}")
@@ -52,10 +51,8 @@ class MCPClient:
             # 清理 exit_stack
             if hasattr(self, 'exit_stack'):
                 try:
-                    # 使用 asyncio.shield 保护关闭操作，避免被取消
                     await asyncio.shield(self.exit_stack.aclose())
                 except asyncio.CancelledError:
-                    # 如果被取消，记录并继续
                     logger.debug(f"Close cancelled for {self.name}")
                 except Exception as e:
                     logger.warning(f"Error closing exit stack for {self.name}: {e}")
@@ -77,26 +74,38 @@ class MCPClient:
     
     async def connect_to_server(self):
         """连接到 MCP 服务器"""
+        import os
+        # 设置环境变量抑制子进程的输出
+        env = os.environ.copy()
+        env["NPM_CONFIG_FUND"] = "false"
+        env["NPM_CONFIG_AUDIT"] = "false"
+        env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
+        env["NO_UPDATE_NOTIFIER"] = "true"
+        env["NODE_NO_WARNINGS"] = "1"
+        env["UV_NO_PROGRESS"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+
         server_params = StdioServerParameters(
             command=self.command,
-            args=self.args
+            args=self.args,
+            env=env
         )
-        
+
         stdio_transport = await self.exit_stack.enter_async_context(
             stdio_client(server_params)
         )
-        
+
         self.stdio, self.write = stdio_transport
-        
+
         self.session = await self.exit_stack.enter_async_context(
             ClientSession(self.stdio, self.write)
         )
-        
+
         await self.session.initialize()
-        
+
         response = await self.session.list_tools()
         tools = response.tools
-        
+
         self.tools = []
         for tool in tools:
             tool_dict = {
@@ -105,7 +114,7 @@ class MCPClient:
                 "inputSchema": tool.inputSchema if hasattr(tool, 'inputSchema') else {}
             }
             self.tools.append(tool_dict)
-        
+
         print(f"\nConnected to server '{self.name}' with tools:", 
               [tool.name for tool in tools])
 

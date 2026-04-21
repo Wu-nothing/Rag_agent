@@ -12,8 +12,8 @@ import asyncio
 import os
 import sys
 import warnings
+import json
 from pathlib import Path
-
 from config import Config
 from logger import logger
 from MCPClient import MCPClient
@@ -21,25 +21,32 @@ from mcp_servers import MCP_SERVERS
 from Agent import Agent
 from EmbeddingRetriver import EmbeddingRetriever
 from logTitle import logTitle
-from text_splitter import split_daodejing, split_general
+#from text_splitter import split_daodejing, split_general
 
 # 忽略资源警告
 warnings.filterwarnings("ignore", category=ResourceWarning)
 
 
 class RAGAgent:
-    """RAG Agent 管理器（单例模式）"""
+    """RAG Agent 管理器（单例模式，支持增量同步）"""
     
     _instance = None
     _agent = None
     _retriever = None
-    _mcp_clients = None  # 缓存 MCP 客户端
+    _mcp_clients = None
     
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
+            cls._instance._initialized = False  # 添加初始化标志
         return cls._instance
     
+
+    def __init__(self):
+        if not getattr(self, '_initialized', False):
+            # 其他初始化可以放在这里
+            self._initialized = True
+
     def _create_mcp_clients(self):
         """创建 MCP 客户端（只创建一次）"""
         if self._mcp_clients is None:
@@ -54,37 +61,22 @@ class RAGAgent:
         return self._mcp_clients
     
     async def get_retriever(self):
-        """获取检索器（ChromaDB 自动持久化）"""
+        """获取检索器（支持增量同步）"""
         if self._retriever is not None:
-            logger.info("Using cached retriever")
+            logger.info("Using cached retriever, checking for updates...")
+            await self._sync_knowledge()
             return self._retriever
 
         logger.info("Creating new retriever...")
         retriever = EmbeddingRetriever()
-
-        # 检查是否已有数据（ChromaDB 自动持久化）
-        if retriever.vectorStore.get_size() > 0:
-            logger.info(f"Loaded existing ChromaDB data with {retriever.vectorStore.get_size()} documents")
-            self._retriever = retriever
-            return self._retriever
-
-        # 首次运行，索引文档
-        if not os.path.exists(Config.KNOWLEDGE_DIR):
-            logger.warning(f"Knowledge directory not found: {Config.KNOWLEDGE_DIR}")
-            self._retriever = retriever
-            return self._retriever
-
-        await self._index_knowledge(retriever)
-
         self._retriever = retriever
+        await self._sync_knowledge()
         return self._retriever
     
     async def get_agent(self, context: str = ""):
         """获取 Agent（复用实例）"""
         if self._agent is None:
-            # 只在第一次创建 Agent 时创建 MCP 客户端
             mcp_clients = self._create_mcp_clients()
-            
             self._agent = Agent(
                 model=Config.LLM_MODEL,
                 mcpClients=mcp_clients,
@@ -92,7 +84,6 @@ class RAGAgent:
             )
             await self._agent.init()
             logger.info("Agent initialized")
-        
         return self._agent
     
     async def retrieve_context(self, query: str):
@@ -103,24 +94,20 @@ class RAGAgent:
 
         logger.info(f"Retrieving context for: {query[:50]}...")
 
-        # 获取带分数的检索结果（候选数量 = TOP_K * 倍数）
         candidate_k = Config.TOP_K * Config.CANDIDATE_MULTIPLIER
         results_with_scores = retriever.vectorStore.search_with_scores(query, candidate_k)
         if not results_with_scores:
             return ""
 
-        # 相似度阈值（可根据需要调整，0.5 表示中等相关）
         SIM_THRESHOLD = 0.5
         filtered = [(doc, score, meta) for doc, score, meta in results_with_scores if score >= SIM_THRESHOLD]
         if not filtered:
             logger.info(f"No relevant documents above threshold {SIM_THRESHOLD}")
             return ""
 
-        # 按分数降序排序，取前 TOP_K 个
         filtered.sort(key=lambda x: x[1], reverse=True)
         context_list = [doc for doc, _, _ in filtered[:Config.TOP_K]]
 
-        # 以下 token 截断逻辑保持不变
         import tiktoken
         enc = tiktoken.get_encoding("cl100k_base")
         MAX_DOC_TOKENS = 2000
@@ -145,47 +132,131 @@ class RAGAgent:
     
     async def close(self):
         """清理资源"""
+        # 安全检查 _initialized 属性
+        if not getattr(self, '_initialized', False):
+            # 如果没有初始化标志，仍然需要关闭 agent 和 retriever（如果存在）
+            if self._agent:
+                await self._agent.close()
+            if self._retriever:
+                await self._retriever.close()
+            return
+        
         if self._agent:
             await self._agent.close()
         if self._retriever:
             await self._retriever.close()
-    async def _index_knowledge(self, retriever):
-        """索引知识库（自动识别文件类型并切分）"""
+
+
+    
+    # ========== 增量同步方法 ==========
+    async def _sync_knowledge(self):
+        """
+        增量同步知识库：检测新增、修改、删除的文件并更新向量库
+        """
+        if self._retriever is None:
+            return
+        retriever = self._retriever
+
+        manifest_path = os.path.join(Config.CACHE_DIR, "file_manifest.json")
+
+        # 加载现有清单
+        if os.path.exists(manifest_path):
+            with open(manifest_path, 'r', encoding='utf-8') as f:
+                old_manifest = json.load(f)
+        else:
+            old_manifest = {}
+
+        # 获取当前 knowledge 目录下的所有支持文件
+        from document_loader import is_supported_file
+        current_files = {}
+        for file in os.listdir(Config.KNOWLEDGE_DIR):
+            if not is_supported_file(file):
+                continue
+            file_path = os.path.join(Config.KNOWLEDGE_DIR, file)
+            stat = os.stat(file_path)
+            current_files[file] = {
+                "mtime": stat.st_mtime,
+                "size": stat.st_size
+            }
+
+        # 识别变更
+        added = []
+        modified = []
+        deleted = []
+
+        for file, info in current_files.items():
+            if file not in old_manifest:
+                added.append(file)
+            elif (info["mtime"] != old_manifest[file]["mtime"] or
+                  info["size"] != old_manifest[file]["size"]):
+                modified.append(file)
+
+        for file in old_manifest:
+            if file not in current_files:
+                deleted.append(file)
+
+        if not added and not modified and not deleted:
+            logger.info("No changes detected in knowledge base")
+            return
+
+        # 处理删除的文件
+        for file in deleted:
+            await self._delete_file_from_vectorstore(retriever, file)
+            logger.info(f"Deleted file from vector store: {file}")
+
+        # 处理修改的文件（先删除旧数据，再重新添加）
+        for file in modified:
+            await self._delete_file_from_vectorstore(retriever, file)
+            logger.info(f"Modified file, re-indexing: {file}")
+
+        # 处理新增和修改的文件（统一重新索引）
+        files_to_index = added + modified
+        if files_to_index:
+            await self._index_files(retriever, files_to_index)
+
+        # 更新清单
+        new_manifest = {file: current_files[file] for file in current_files}
+        with open(manifest_path, 'w', encoding='utf-8') as f:
+            json.dump(new_manifest, f, indent=2, ensure_ascii=False)
+
+        logger.info(f"Sync completed: added={len(added)}, modified={len(modified)}, deleted={len(deleted)}")
+
+    async def _delete_file_from_vectorstore(self, retriever, filename):
+        """从向量库中删除属于某个文件的所有文档"""
+        retriever.vectorStore.collection.delete(where={"source": filename})
+
+    async def _index_files(self, retriever, filenames):
+        """对指定的文件列表进行索引（切分、添加）"""
+        from document_loader import extract_text_from_file
+        from text_splitter import split_document
+
         texts = []
         metadatas = []
 
-        for file in os.listdir(Config.KNOWLEDGE_DIR):
-            if not file.endswith(('.txt', '.md', '.rst', '.json')):
-                continue
+        for file in filenames:
             file_path = os.path.join(Config.KNOWLEDGE_DIR, file)
-            try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                if not content.strip():
-                    continue
+            content = extract_text_from_file(file_path)
+            if not content:
+                logger.warning(f"Failed to extract text from {file}")
+                continue
 
-                # 根据文件名选择切分方式
-                if "道德经" in file:
-                    chunks_with_meta = split_daodejing(content, file)
-                else:
-                    chunks_with_meta = [(chunk, {"source": file}) for chunk, _ in split_general(content)]
-
-                for chunk_text, extra_meta in chunks_with_meta:
-                    texts.append(chunk_text)
-                    meta = {"source": file}
-                    meta.update(extra_meta)
-                    metadatas.append(meta)
-
-                logger.info(f"Split {file} into {len(chunks_with_meta)} chunks")
-            except Exception as e:
-                logger.error(f"Error processing {file}: {e}")
+            chunks = split_document(content, file)
+            for chunk_text, meta in chunks:
+                texts.append(chunk_text)
+                metadatas.append(meta)
+            logger.info(f"Split {file} into {len(chunks)} chunks")
 
         if texts:
-            logger.info(f"Adding {len(texts)} chunks to vector store...")
             await retriever.embed_documents_batch(texts, metadatas)
-        else:
-            logger.warning("No valid documents found")
 
+
+
+
+
+
+
+
+#=========================运行代码===========================
 
 async def interactive_mode():
     """多轮交互模式"""
@@ -237,11 +308,15 @@ async def interactive_mode():
                 continue
             
             if user_input.lower() == '/reload':
+                # 强制全量重建知识库
+                print("🔄 正在重建知识库...")
+                manifest_path = os.path.join(Config.CACHE_DIR, "file_manifest.json")
+                if os.path.exists(manifest_path):
+                    os.remove(manifest_path)
                 retriever = await manager.get_retriever()
                 retriever.vectorStore.clear()
-                print("🔄 重新加载文档...")
-                await manager._index_knowledge(retriever)
-                print(f"✅ 重新索引完成")
+                await manager._sync_knowledge()   # 重新同步（全量）
+                print("✅ 知识库已完全重建")
                 continue
             
             if user_input.lower() == '/save':
